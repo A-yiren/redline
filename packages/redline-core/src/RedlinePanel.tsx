@@ -59,7 +59,8 @@ export function RedlinePanel({
   const [err, setErr] = useState<string | null>(null);
   const [activeUnitId, setActiveUnitId] = useState<string>("");
 
-  const { annotations, addAnnotation, removeAnnotation, exportText } = useAnnotations(host, doc);
+  const { annotations, loaded: annotationsLoaded, addAnnotation, updateAnnotation, removeAnnotation, exportText } =
+    useAnnotations(host, doc);
 
   useEffect(() => {
     let cancelled = false;
@@ -112,15 +113,16 @@ export function RedlinePanel({
 
   const renderOverlay = useCallback(
     (unitId: string) =>
-      readOnly ? null : (
+      readOnly || !annotationsLoaded ? null : (
         <AnnotationLayer
           unitId={unitId}
           annotations={annotations.filter((a) => a.unitId === unitId)}
           onAdd={addAnnotation}
+          onUpdate={updateAnnotation}
           onRemove={removeAnnotation}
         />
       ),
-    [annotations, addAnnotation, removeAnnotation, readOnly],
+    [annotations, annotationsLoaded, addAnnotation, updateAnnotation, removeAnnotation, readOnly],
   );
 
   const openExternal = host.openExternal ? () => host.openExternal!(path) : undefined;

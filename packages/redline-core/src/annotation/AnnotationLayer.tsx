@@ -8,7 +8,7 @@
  * 浏览模式（view）下整个 SVG pointer-events:none，不挡住底下内容的滚动/选择/3D 拖拽；
  * 已有的标注形状单独设 pointer-events:auto，浏览模式下仍然可以点开看/删。
  */
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RedlineAnnotation, RedlineAnnotationKind } from "../document-model";
 
 type Mode = "view" | RedlineAnnotationKind;
@@ -31,6 +31,7 @@ export interface AnnotationLayerProps {
   unitId: string;
   annotations: RedlineAnnotation[];
   onAdd: (a: RedlineAnnotation) => void;
+  onUpdate?: (id: string, patch: Pick<RedlineAnnotation, "note">) => void;
   onRemove?: (id: string) => void;
 }
 
@@ -42,21 +43,38 @@ const TOOLS: { mode: Mode; label: string }[] = [
   { mode: "note", label: "批注" },
 ];
 
-let seq = 0;
 function nextId(): string {
-  seq += 1;
-  return `a${Date.now().toString(36)}${seq.toString(36)}`;
+  return globalThis.crypto?.randomUUID?.() ?? `a${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 }
 
 const MIN_SIZE = 0.005; // 太小的框/画笔视为误触，不生成标注
+const MIN_POINT_DISTANCE = 0.0025;
 
-export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: AnnotationLayerProps) {
+export function AnnotationLayer({ unitId, annotations, onAdd, onUpdate, onRemove }: AnnotationLayerProps) {
   const [mode, setMode] = useState<Mode>("view");
   const svgRef = useRef<SVGSVGElement>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [pendingNote, setPendingNote] = useState<PendingNote | null>(null);
   const [noteText, setNoteText] = useState("");
   const [viewing, setViewing] = useState<RedlineAnnotation | null>(null);
+  const [editingText, setEditingText] = useState("");
+
+  useEffect(() => {
+    if (!viewing || annotations.some((annotation) => annotation.id === viewing.id)) return;
+    setViewing(null);
+  }, [annotations, viewing]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setDraft(null);
+      setPendingNote(null);
+      setViewing(null);
+      setNoteText("");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const toFrac = (e: { clientX: number; clientY: number }): Point => {
     const rect = svgRef.current!.getBoundingClientRect();
@@ -74,19 +92,31 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
       return;
     }
     svgRef.current?.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    setViewing(null);
     setDraft({ kind: mode, start: p, points: [p] });
   };
 
   const onPointerMoveHandler = (e: React.PointerEvent<SVGSVGElement>) => {
     if (!draft) return;
     const p = toFrac(e);
-    setDraft((d) => (d ? { ...d, points: d.kind === "freehand" ? [...d.points, p] : [d.start, p] } : d));
+    setDraft((d) => {
+      if (!d) return d;
+      if (d.kind !== "freehand") return { ...d, points: [d.start, p] };
+      const previous = d.points[d.points.length - 1] ?? d.start;
+      if (distance(previous, p) < MIN_POINT_DISTANCE) return d;
+      return { ...d, points: [...d.points, p] };
+    });
   };
 
   const onPointerUpHandler = () => {
     if (!draft) return;
     const last = draft.points[draft.points.length - 1] ?? draft.start;
     if (draft.kind === "arrow") {
+      if (distance(draft.start, last) < MIN_SIZE) {
+        setDraft(null);
+        return;
+      }
       setPendingNote({ kind: "arrow", points: [draft.start, last], anchor: last });
     } else if (draft.kind === "rect") {
       const bbox = {
@@ -101,7 +131,7 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
       }
       setPendingNote({ kind: "rect", bbox, anchor: { x: bbox.x, y: bbox.y } });
     } else if (draft.kind === "freehand") {
-      if (draft.points.length < 2) {
+      if (draft.points.length < 2 || pointSpan(draft.points) < MIN_SIZE) {
         setDraft(null);
         return;
       }
@@ -118,7 +148,7 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
       kind: pendingNote.kind,
       bbox: pendingNote.bbox,
       points: pendingNote.points,
-      note: noteText.trim() || "（无说明）",
+      note: noteText.trim() || defaultNoteFor(pendingNote.kind),
       createdAt: Date.now(),
     });
     setPendingNote(null);
@@ -130,7 +160,7 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
   };
 
   return (
-    <div className="absolute inset-0">
+    <div className="absolute inset-0" style={{ pointerEvents: "none" }}>
       <svg
         ref={svgRef}
         viewBox="0 0 100 100"
@@ -140,6 +170,7 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMoveHandler}
         onPointerUp={onPointerUpHandler}
+        onPointerCancel={() => setDraft(null)}
       >
         <defs>
           <marker id="redline-arrowhead" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
@@ -147,7 +178,15 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
           </marker>
         </defs>
         {annotations.map((a) => (
-          <AnnotationShape key={a.id} a={a} onClick={() => mode === "view" && setViewing(a)} />
+          <AnnotationShape
+            key={a.id}
+            a={a}
+            onClick={() => {
+              if (mode !== "view") return;
+              setViewing(a);
+              setEditingText(a.note);
+            }}
+          />
         ))}
         {draft && <DraftShape draft={draft} />}
       </svg>
@@ -165,9 +204,18 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
       {viewing && (
         <div
           className="absolute z-10 bg-neutral-900 text-white border border-white/20 rounded p-2 shadow-xl max-w-[220px] text-[12px]"
-          style={{ left: `${anchorOf(viewing).x * 100}%`, top: `${anchorOf(viewing).y * 100}%` }}
+          style={{ ...popupPosition(anchorOf(viewing)), pointerEvents: "auto" }}
         >
-          <div className="whitespace-pre-wrap mb-1.5">{viewing.note}</div>
+          {onUpdate ? (
+            <textarea
+              autoFocus
+              value={editingText}
+              onChange={(event) => setEditingText(event.target.value)}
+              className="w-52 h-16 text-[12px] bg-black/40 text-white rounded p-1.5 outline-none resize-none"
+            />
+          ) : (
+            <div className="whitespace-pre-wrap mb-1.5">{viewing.note}</div>
+          )}
           <div className="flex gap-1.5 justify-end">
             <button
               onClick={() => setViewing(null)}
@@ -175,6 +223,18 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
             >
               关闭
             </button>
+            {onUpdate && (
+              <button
+                onClick={() => {
+                  onUpdate(viewing.id, { note: editingText });
+                  setViewing(null);
+                }}
+                disabled={!editingText.trim()}
+                className="text-[11px] px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40"
+              >
+                保存
+              </button>
+            )}
             {onRemove && (
               <button
                 onClick={() => {
@@ -190,7 +250,10 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
         </div>
       )}
 
-      <div className="absolute top-1.5 right-1.5 flex gap-0.5 bg-black/60 rounded p-0.5 backdrop-blur-sm z-10">
+      <div
+        className="absolute top-1.5 right-1.5 flex gap-0.5 bg-black/60 rounded p-0.5 backdrop-blur-sm z-10"
+        style={{ pointerEvents: "auto" }}
+      >
         {TOOLS.map((t) => (
           <button
             key={t.mode}
@@ -203,9 +266,40 @@ export function AnnotationLayer({ unitId, annotations, onAdd, onRemove }: Annota
             {t.label}
           </button>
         ))}
+        {annotations.length > 0 && onRemove && (
+          <button
+            onClick={() => onRemove(annotations[annotations.length - 1]!.id)}
+            className="text-[11px] px-2 py-1 rounded text-white/70 hover:bg-white/10"
+            title="撤销最后一条标注"
+          >
+            撤销
+          </button>
+        )}
       </div>
     </div>
   );
+}
+
+function distance(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function pointSpan(points: Point[]): number {
+  const xs = points.map((point) => point.x);
+  const ys = points.map((point) => point.y);
+  return Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+}
+
+function defaultNoteFor(kind: RedlineAnnotationKind): string {
+  return kind === "note" ? "请检查这里" : "请按标记调整这里";
+}
+
+function popupPosition(anchor: Point): React.CSSProperties {
+  return {
+    left: `${anchor.x * 100}%`,
+    top: `${anchor.y * 100}%`,
+    transform: `translate(${anchor.x > 0.65 ? "-100%" : "0"}, ${anchor.y > 0.65 ? "-100%" : "0"})`,
+  };
 }
 
 function anchorOf(a: RedlineAnnotation): Point {
@@ -316,7 +410,7 @@ function NotePopup({
   return (
     <div
       className="absolute z-10 bg-neutral-900 border border-white/20 rounded p-2 shadow-xl flex flex-col gap-1.5"
-      style={{ left: `${anchor.x * 100}%`, top: `${anchor.y * 100}%` }}
+      style={{ ...popupPosition(anchor), pointerEvents: "auto" }}
     >
       <textarea
         autoFocus
